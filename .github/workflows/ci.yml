@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: biology
+          POSTGRES_USER: biology
+          POSTGRES_PASSWORD: biology
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U biology -d biology"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.5.2
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Enforce symbol and randomness policy
+        run: pnpm run check:symbols
+
+      - name: Typecheck workspace
+        run: pnpm run typecheck
+
+      - name: Run unit and integration tests
+        run: pnpm run test
+
+      - name: Run population and LOD benchmark
+        run: pnpm --filter @biology/sim run bench
+
+      - name: Build server and web bundles
+        run: |
+          pnpm --filter @biology/server build
+          pnpm --filter @biology/web exec vite build
+
+      - name: Verify production pg driver on real PostgreSQL
+        env:
+          PG_VERIFY_ADMIN_URL: postgresql://biology:biology@127.0.0.1:5432/postgres
+        run: node scripts/verify-postgres.mjs
+
+      - name: Install Chromium for browser tests
+        run: pnpm --filter @biology/web exec playwright install --with-deps chromium
+
+      - name: Run full-stack browser tests against Node and PostgreSQL
+        env:
+          NODE_ENV: production
+          APP_ORIGIN: http://127.0.0.1:3000
+          DATABASE_URL: postgresql://biology:biology@127.0.0.1:5432/biology
+          E2E_NO_SERVER: "1"
+          E2E_BASE_URL: http://127.0.0.1:3000
+        run: |
+          node apps/server/dist/index.js > server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true; cat server.log" EXIT
+          for i in $(seq 1 40); do
+            if node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
+              break
+            fi
+            sleep 1
+          done
+          pnpm --filter @biology/web test:e2e
+
+      - name: Upload browser failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results
+          retention-days: 7
+
+  docker-smoke:
+    name: docker-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t biology:ci .
+
+      - name: Smoke test container with PostgreSQL
+        env:
+          POSTGRES_PASSWORD: ci-postgres-password
+          APP_PORT: "18080"
+          APP_ORIGIN: http://127.0.0.1:18080
+          GITHUB_CLIENT_ID: ""
+          GITHUB_CLIENT_SECRET: ""
+        run: |
+          docker compose -p biologyci up -d db
+          docker run -d --name biology-ci-app --network biologyci_default \
+            -e NODE_ENV=production \
+            -e APP_ORIGIN=http://127.0.0.1:18080 \
+            -e DATABASE_URL=postgresql://biology:ci-postgres-password@db:5432/biology \
+            -p 18080:3000 biology:ci
+          for i in $(seq 1 45); do
+            if node -e "fetch('http://127.0.0.1:18080/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
+              echo "Container healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs biology-ci-app
+          exit 1
+
+      - name: Clean up Docker resources
+        if: always()
+        run: |
+          docker rm -f biology-ci-app 2>/dev/null || true
+          docker compose -p biologyci down -v --remove-orphans 2>/dev/null || true

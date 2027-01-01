@@ -1,0 +1,29 @@
+{
+  "name": "biology-evolution-sandbox",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Open-ended evolutionary life sandbox with layered genetics, 3D organism morphogenesis, small-model learning, and portable bio codes",
+  "type": "module",
+  "packageManager": "pnpm@10.5.2",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @biology/server --filter @biology/web dev",
+    "build": "pnpm -r --sort build",
+    "typecheck": "pnpm -r --sort typecheck",
+    "test": "pnpm -r --sort test",
+    "start": "pnpm --filter @biology/server start",
+    "test:e2e": "pnpm --filter @biology/web test:e2e",
+    "bench": "pnpm --filter @biology/sim run bench",
+    "assets": "tsx scripts/make-release-assets.ts",
+    "check:symbols": "node scripts/check-symbols.mjs",
+    "check": "pnpm run check:symbols && pnpm run typecheck && pnpm run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}
